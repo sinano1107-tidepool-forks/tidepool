@@ -2682,13 +2682,14 @@ interface Felled {
  *  cancel で cancelled になるもの —— を挟む)、宛先がブランチに依存すれば倒れる。`throughExaminees` は Interview の root から対象を経て受験者へ
  *  降りる(cascade だけ —— 受験者は門も捨てるものの数えも持たない、ADR 0267 決定3)。 */
 function cancelScope(db: Db, rootIds: string[], { throughExaminees }: { throughExaminees: boolean }): Felled[] {
+  const parent = delegationSql("c").parent;
   const rows = db
     .prepare(
       `WITH RECURSIVE walk(id, up) AS (
          SELECT value, NULL FROM json_each(@roots)
          UNION
          SELECT c.id, w.id FROM tasks c LEFT JOIN interview_targets it ON it.id = c.interview_target_id
-           JOIN walk w ON w.id = ${throughExaminees ? "COALESCE(c.parent_id, it.task_id)" : "c.parent_id"})
+           JOIN walk w ON w.id = ${throughExaminees ? `COALESCE(${parent}, it.task_id)` : parent})
        SELECT t.id, w.up, t.type, t.status, ${survivesParentCancelSql("t")} AS survives, ${rcaSql("t")} AS rca, ${isAuditSql("t.id")} AS audit,
          ${pendingWorkChildSql("t")} AS pending_work, t.question_kept_pickup IS NOT NULL AS kept
        FROM walk w JOIN tasks t ON t.id = w.id`,
@@ -3052,8 +3053,9 @@ export function answerQuestion(
         }
         const failed = getTask(db, question.parent_id!)!;
         cancelTask(db, answerCancelRoots(db, question, answer), question.id, HUMAN_ACTOR_ID, now, origin, stoppedResolver);
-        if (failed.parent_id !== null) {
-          unblockTarget = getTask(db, failed.parent_id);
+        const { parent } = delegation(failed);
+        if (parent !== null) {
+          unblockTarget = getTask(db, parent);
           break;
         }
         // 受験者の abandon が倒すのは受験者だけ。採点できる答案も未決着の答案も残らない Interview は、この答えで終える(ADR 0247 決定1 / ADR 0267 決定3)
@@ -3356,19 +3358,14 @@ function interviewLeftEmpty(db: Db, rootId: string): boolean {
 
 /** The scope shared by abandon and held (ADR 0048): the failed task itself,
  *  plus siblings from the same decision only when the failed task has one —
- *  an Interview examinee rests on no decision, so its scope is itself (ADR 0267 決定1).
- *  The explicit IS NOT NULL guard prevents the SQL analogue of null === null. */
+ *  an Interview examinee rests on no decision, so its scope is itself (ADR 0267 決定1). */
 function abandonScopeSql(failedRef: string, candidateRef: string): string {
+  const failed = delegationSql(failedRef);
   return `(
     ${unsettledSql(`${candidateRef}.status`)}
     AND (
       ${candidateRef}.id = ${failedRef}.id
-      OR (
-        ${failedRef}.based_on_decision IS NOT NULL
-        AND ${candidateRef}.parent_id = ${failedRef}.parent_id
-        AND ${candidateRef}.id <> ${failedRef}.id
-        AND ${candidateRef}.based_on_decision = ${failedRef}.based_on_decision
-      )
+      OR ${delegatedChildSql(failed.parent, candidateRef, failed.decision)}
     )
   )`;
 }
@@ -3385,13 +3382,13 @@ export function declarePremiseBreach(
   origin: EventOrigin,
 ): Task | undefined {
   if (origin === "worker") assertNotResolverExit(db, task);
-  if (task.type !== "work" || task.based_on_decision === null) {
+  const { decision } = delegation(task);
+  if (task.type !== "work" || decision === null) {
     throw new DomainError(
       "only a child of a decomposition decision can declare a premise breach — " +
         "a root task or an attached child escalates instead",
     );
   }
-  const decision = task.based_on_decision;
   let question: Task | undefined;
   db.transaction(() => {
     const { prior } = db
@@ -3430,7 +3427,7 @@ export function declarePremiseBreach(
  *  parent verbs, and the refusal of plain decompose. */
 function openPremiseBreachChildId(db: Db, parentId: string): string | undefined {
   const row = db
-    .prepare("SELECT id FROM tasks WHERE parent_id = ? AND premise_breach_decision IS NOT NULL LIMIT 1")
+    .prepare(`SELECT id FROM tasks c WHERE ${delegatedChildSql("?", "c")} AND c.premise_breach_decision IS NOT NULL LIMIT 1`)
     .get(parentId) as { id: string } | undefined;
   return row?.id;
 }
@@ -4792,13 +4789,13 @@ function parentOrOriginSql(taskRef: string): string {
   return `COALESCE(${taskRef}.parent_id, ${taskRef}.origin_task_id)`;
 }
 
-/** `idRef` at depth 0 and above it, nearest first, the tasks it is reached from on the delegation side —— `delegatedChildSql`, the edge held follows
+/** `idRef` at depth 0 and above it, nearest first, the tasks it is reached from on the delegation side —— `delegatedChildOrPlanRootSql`, the edge held follows
  *  down, walked up. */
 function delegationLineSql(idRef: string): string {
   return `WITH RECURSIVE line(id, depth) AS (
       SELECT ${idRef}, 0
       UNION ALL SELECT upper.id, line.depth + 1 FROM line JOIN tasks lower ON lower.id = line.id
-        JOIN tasks upper ON upper.id = ${parentOrOriginSql("lower")} AND ${delegatedChildSql("upper.id", "lower")})`;
+        JOIN tasks upper ON upper.id = ${parentOrOriginSql("lower")} AND ${delegatedChildOrPlanRootSql("upper.id", "lower")})`;
 }
 
 /** ADR 0528 決定4: the tasks whose issues' dependencies hold `idRef` back, nearest first —— itself, and for the work of a plan its ancestors on the
@@ -4827,7 +4824,7 @@ export function delegationAncestorIds(db: Db, taskId: string): string[] {
 export function unsettledPlanWork(db: Db, taskId: string): Task[] {
   const ids = db
     .prepare(
-      `SELECT c.id FROM tasks c WHERE ${delegatedChildSql("@taskId", "c")} AND ${unsettledSql("c.status")} AND c.type <> 'question'
+      `SELECT c.id FROM tasks c WHERE ${delegatedChildOrPlanRootSql("@taskId", "c")} AND ${unsettledSql("c.status")} AND c.type <> 'question'
          AND (c.origin_task_id IS NOT NULL OR ${awaitedChildSql("c")}) ORDER BY c.sort_key`,
     )
     .pluck()
@@ -5046,7 +5043,7 @@ export function editTask(
  *  `parentRef` is the SQL expression holding the parent's id. */
 function unfinishedChildSql(parentRef: string, besidesKeptWork = false): string {
   return `(EXISTS (SELECT 1 FROM tasks c
-            WHERE c.parent_id = ${parentRef}
+            WHERE ${delegatedChildSql(parentRef, "c")}
               AND ${unsettledSql("c.status")}
               AND (${awaitedChildSql("c")} OR ${resolverSql("c")})${besidesKeptWork ? " AND c.question_kept_pickup IS NULL" : ""})
           OR ${unsettledAuditSql(parentRef)} OR ${unsettledExamineeSql(parentRef)})`;
@@ -5072,9 +5069,9 @@ function unsettledExamineeSql(parentRef: string): string {
  *  破綻の abandon の範囲に入る親。pickup の blocked の門だけが読む例外で、blocked の導出は変えない。 */
 function earlyIntegrationReturnSql(parentRef: string): string {
   return `EXISTS (SELECT 1 FROM tasks d
-            WHERE d.parent_id = ${parentRef} AND d.premise_breach_decision IS NOT NULL
+            WHERE ${delegatedChildSql(parentRef, "d")} AND d.premise_breach_decision IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM tasks c
-                WHERE c.parent_id = ${parentRef}
+                WHERE ${delegatedChildSql(parentRef, "c")}
                   AND ${unsettledSql("c.status")}
                   -- ADR 0492 決定3: 解き手は分解判断に乗らないので破綻の abandon の範囲に入らない —— 範囲の判定(NULL を返しうる)に通さず、それだけで塞ぐ
                   AND ((${awaitedChildSql("c")} AND NOT ${abandonScopeSql("d", "c")}) OR ${resolverSql("c")})))`;
@@ -5087,7 +5084,7 @@ function earlyIntegrationReturnSql(parentRef: string): string {
 function awaitedChildSql(rowRef: string): string {
   // 提案を運ぶ question は付帯子(ADR 0120 決定3): 適用は盤面が行うので親は見届けない
   // 異議の修理の宛先を問う question も修理と同じ付帯子(ADR 0459 決定5 / ADR 0237 決定4)。CI 修理子の宛先も同じ(ADR 0516 決定5)
-  return `(${rowRef}.based_on_decision IS NOT NULL OR (${rowRef}.type = 'question' AND ${rowRef}.question_proposal IS NULL
+  return `(${delegationSql(rowRef).decision} IS NOT NULL OR (${rowRef}.type = 'question' AND ${rowRef}.question_proposal IS NULL
     AND ${pendingObjectionRepairTypeSql(rowRef)} IS NULL AND ${pendingCiRepairSql(rowRef)} IS NULL))`;
 }
 
@@ -5673,8 +5670,8 @@ function assertReturnDestination(db: Db, input: Pick<RegisterTaskInput, "type" |
 /** The parent this row is holding up, or NULL — `listYourTasks` and `questionBlocking` share it. A settled parent waits on nothing
  *  (ADR 0458 決定5: a version question under a settled task holds its readers, not the task). */
 function blockingSql(rowRef: string): string {
-  return `CASE WHEN (${awaitedChildSql(rowRef)} OR ${resolverSql(rowRef)}) AND EXISTS (SELECT 1 FROM tasks bp WHERE bp.id = ${rowRef}.parent_id AND ${unsettledSql("bp.status")})
-    THEN ${rowRef}.parent_id END`;
+  return `CASE WHEN (${awaitedChildSql(rowRef)} OR ${resolverSql(rowRef)}) AND EXISTS (SELECT 1 FROM tasks bp WHERE ${delegatedChildSql("bp.id", rowRef)} AND ${unsettledSql("bp.status")})
+    THEN ${delegationSql(rowRef).parent} END`;
 }
 
 /** あるタスクを根とする子孫全体(根自身を含む)の CTE。`rootRef` は根の id を持つ SQL 式
@@ -5885,9 +5882,23 @@ function planWorkSql(idRef: string): string {
       SELECT 1 FROM up JOIN tasks a ON a.id = up.id WHERE a.parent_id IS NOT NULL AND NOT ${awaitedChildSql("a")}))`;
 }
 
-/** 委譲の側の子(ADR 0384 決定4): `parent_id` の子と、計画の work を分解元に持つ根。held が下る範囲(ADR 0458 決定7)。 */
-function delegatedChildSql(parentIdRef: string, childRef: string): string {
-  return `(${childRef}.parent_id = ${parentIdRef} OR (${childRef}.origin_task_id = ${parentIdRef} AND ${planWorkSql(parentIdRef)}))`;
+// ADR 0384 決定4: 委譲の読み手が親と分解判断から子を選ぶ場所を1つにする。計画の work が置いた根もここで扱う。
+function delegation<P, D>(child: { parent_id: P; based_on_decision: D }, source: { based_on_decision: D } = child) {
+  return { parent: child.parent_id, decision: source.based_on_decision };
+}
+
+function delegationSql(row: string) {
+  return delegation({ parent_id: `${row}.parent_id`, based_on_decision: `${row}.based_on_decision` });
+}
+
+function delegatedChildSql(parent: string, child: string, decision?: string): string {
+  const edge = delegationSql(child);
+  if (decision === undefined) return `${edge.parent} = ${parent}`;
+  return `(${decision} IS NOT NULL AND ${edge.parent} = ${parent} AND ${edge.decision} = ${decision})`;
+}
+
+function delegatedChildOrPlanRootSql(parent: string, child: string): string {
+  return `(${delegatedChildSql(parent, child)} OR (${child}.origin_task_id = ${parent} AND ${planWorkSql(parent)}))`;
 }
 
 /** Held (GLOSSARY.md, ADR 0006 / 0048): while a question is unanswered, keep
@@ -5906,7 +5917,7 @@ const HELD_IDS_CTE = `
     FROM tasks q
     JOIN tasks asked ON asked.id = q.parent_id
     JOIN tasks candidate ON (
-      ${delegatedChildSql("asked.id", "candidate")}
+      ${delegatedChildOrPlanRootSql("asked.id", "candidate")}
       OR (
         q.question_cancel_option IS NOT NULL
         AND candidate.id <> asked.id
@@ -5919,7 +5930,7 @@ const HELD_IDS_CTE = `
     FROM tasks declarer JOIN tasks candidate ON ${abandonScopeSql("declarer", "candidate")}
     WHERE declarer.premise_breach_decision IS NOT NULL
     UNION
-    SELECT c.id, h.question_id FROM held_ids h JOIN tasks c ON ${delegatedChildSql("h.id", "c")}
+    SELECT c.id, h.question_id FROM held_ids h JOIN tasks c ON ${delegatedChildOrPlanRootSql("h.id", "c")}
   )
 `;
 
@@ -6537,10 +6548,12 @@ export function taskHistoryRows(db: Db, taskId: string, readingChildId?: string)
       timeline.push({ eventId: event.id, kind: "entry", value: { id: event.id, stopped_by_human } });
     }
   }
-  for (const child of [...listChildren(db, taskId), ...listExaminees(db, taskId)]) {
+  for (const child of [...listDelegatedChildren(db, taskId), ...listExaminees(db, taskId)]) {
     const registered = latestEventOfTask(db, child.id, "task_registered");
     if (!registered) continue;
-    const based_on_decision = child.interview_target_id === null ? registered.payload.based_on_decision : posed;
+    const based_on_decision = child.interview_target_id === null
+      ? delegation(child, { based_on_decision: registered.payload.based_on_decision ?? null }).decision
+      : posed;
     const context: HistoryChildContext = {
       title: child.title,
       purpose: child.purpose,
@@ -6563,7 +6576,7 @@ export function taskHistoryRows(db: Db, taskId: string, readingChildId?: string)
       ...(child.status === "cancelled" ? cancelOrigin(db, child.id) : {}),
     };
     const decision =
-      based_on_decision === undefined ? undefined : decisions.get(based_on_decision);
+      based_on_decision == null ? undefined : decisions.get(based_on_decision);
     if (decision) {
       decision.children.push({ eventId: registered.id, child: context });
     } else {
@@ -6635,8 +6648,16 @@ function premiseBreachReason(db: Db, taskId: string): string {
  *  sibling-title list for the human draft). taskHistoryRows deliberately reorders
  *  these by their registration event ids instead. */
 export function listChildren(db: Db, parentId: string): Task[] {
+  return listChildrenWhere(db, "parent_id = ?", parentId);
+}
+
+function listDelegatedChildren(db: Db, parentId: string): Task[] {
+  return listChildrenWhere(db, delegatedChildSql("?", "tasks"), parentId);
+}
+
+function listChildrenWhere(db: Db, predicate: string, parentId: string): Task[] {
   const rows = db
-    .prepare(`SELECT *, ${taskTierNamesSql("tasks")} FROM tasks WHERE parent_id = ? ORDER BY sort_key`)
+    .prepare(`SELECT *, ${taskTierNamesSql("tasks")} FROM tasks WHERE ${predicate} ORDER BY sort_key`)
     .all(parentId) as TaskRow[];
   return rows.map(rowToTask);
 }
