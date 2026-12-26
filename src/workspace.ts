@@ -871,7 +871,8 @@ function openTaskCheckout(
   const itemOf = (room: WorkspaceConfig) => taskRoomPickupPredicates(db, [task], room.name, workspacesBaseDir)[0]?.describe;
   // ADR 0414 決定1・2・6: 複製(task の checkout と読み専用の checkout 全部)を先に作り、通ってから固定を書く —— 固定が書く `task/<id>` は
   // checkout が受け取った commit。解けない切る元は番地を作る前に `roomForkSource` の文のまま投げる(決定7)
-  const copySource = role === undefined ? copySourceBeforeFixing(db, named, task, () => now, fixing.defaultWorkspaceName) : roomCopySource(db, named, task);
+  const copySource = readBeforeFixing(db, named, task, fixing.defaultWorkspaceName, "before the copy was made", () =>
+    role === undefined ? copySourceBeforeFixing(db, named, task, () => now, fixing.defaultWorkspaceName) : roomCopySource(db, named, task));
   const { source, forkSource } = copySource;
   const real = fixing.realEnvironment && restingReadSource(db, fixing.realEnvironment, now);
   const readCopies = roomsReadBy(db, task).map((room) => ({ room, at: CHECKOUT_LAYOUT.read.at(area, task.id, pickup.id, room.name) }));
@@ -922,7 +923,9 @@ function openTaskCheckout(
     if (fixing.checkBeforeFixing && forkSource !== undefined && "branch" in copySource && copySource.branch === protectedBranch(named)) {
       fixing.checkBeforeFixing(path);
     }
-    diff = resolverValues ? writeResolverDiffStart(task, path, resolverValues) : writeTaskDiffStart(db, named, task, path, now, copySource);
+    diff = resolverValues
+      ? writeResolverDiffStart(task, path, resolverValues)
+      : readBeforeFixing(db, named, task, fixing.defaultWorkspaceName, "before the task branch was fixed", () => writeTaskDiffStart(db, named, task, path, now, copySource));
     if (diff && "start" in diff) boardRefs.push({ ref: TASK_DIFF_START_REF, value: diff.start });
     fixing.fix(forkSource);
     if (resolverValues) startResolverMerge(path);
@@ -3024,10 +3027,12 @@ export async function startHumanWork(
   let missingTips: CopySource["missingTips"];
   await preparedOrRefused(db, workspace, verb, board, async () => {
     // ADR 0390 決定2: 固定の瞬間(`fixTaskAndUnstartedAncestors`)まで await は無い。系譜を読む git の失敗は Quarantine に畳み、拒否はこの外で投げる(中で投げても畳まれる)
-    refusal = returnOwnerRefusal(db, workspace, lineageTaskBranch(db, workspace, task, board.now), verb);
-    if (refusal) return;
+    const copy = readBeforeFixing(db, workspace, task, board.defaultWorkspaceName, "before the copy was made", () => {
+      refusal = returnOwnerRefusal(db, workspace, lineageTaskBranch(db, workspace, task, board.now), verb);
+      return refusal ? undefined : copySourceBeforeFixing(db, workspace, task, board.now, board.defaultWorkspaceName);
+    });
+    if (!copy) return;
     // ADR 0414 決定1・2: 作業台(`board/*` の受け取りまで)を先に作り、通ってから固定を書く —— 名前の場所の側で落ちる扉は固定を何も書かない
-    const copy = copySourceBeforeFixing(db, workspace, task, board.now, board.defaultWorkspaceName);
     try {
       workbench = openHumanWorkWorkbench(workspace, board.workspacesBaseDir, target, copy);
     } catch (err) {
@@ -3725,21 +3730,7 @@ function fixTaskAndUnstartedAncestors(
   const ancestors = transparentToLineage(task.type) ? [] : ancestorsFromTop(db, task).filter((ancestor) => fixedAncestorName(db, workspace, ancestor, defaultWorkspaceName));
   // ADR 0414 決定9: 型付きの拒否は書く前に全員を上から確かめる —— 下で拒んでも上の ref・event・列を残さない(event は append-only)。
   // ADR 0428 決定1・2: 在る ref を採る根拠は基準 —— 最初の作成も作り直しも、基準に在る値なら event を補える。
-  const baseline = refValues(storedRefs(db, workspace.name));
-  const current = taskRefsAtFixing(workspace);
-  for (const member of [...ancestors, task]) {
-    const ref = `refs/heads/${taskBranch(member.id)}`;
-    const actual = current.get(ref);
-    if (actual === undefined) {
-      // ADR 0427 決定1: 一覧が黙って飛ばす行き先の無い symref と、ref が無い場合を区別する。
-      throwIfDangling(workspace.path, ref);
-      continue;
-    }
-    const expected = baseline.get(ref);
-    if (!baselineAllows(expected, actual.value)) {
-      throw taskRefMoved(workspace, ref, "before the task branch was fixed", expected, actual.value);
-    }
-  }
+  const current = compareReliedRefs(db, workspace, task, defaultWorkspaceName, "before the task branch was fixed");
   // 列の出所だけは書く時に読む —— 上で埋めた祖先の列が下の祖先の出所になる(ADR 0372 決定1・3)。
   // 下の祖先の fork 元の読みは帰り先なしで投げない(#3878): 帰り先を奪う決着した祖先の下に未決着の work は残らない —— give-up は session
   // の終わりを待ち、死んだ祖先の下を倒す(ADR 0380 決定2)。cancel は道連れにし、登録の床は拒む(決定5)。task 自身のブランチが在れば
@@ -3750,6 +3741,42 @@ function fixTaskAndUnstartedAncestors(
   }
   const checkedSha = current.get(`refs/heads/${taskBranch(task.id)}`)?.sha;
   createTaskBranch(db, workspace, task, now, { checkedSha, filledFrom: fillOwnColumn ? filledFrom(db, task) : undefined, forkSource });
+}
+
+/** 固定の瞬間が依拠する `task/<id>`: 同じ瞬間に固定する祖先と系譜が読む祖先(系譜に透明な task では親)を上から、見届けが読む修理子、最後に task 自身。
+ *  着地が終わった祖先は無ければ読まずに飛ばす(ADR 0421 決定5)ので、失われた祖先は git で読まない(ADR 0380 決定3)ので、数えない。 */
+function reliedTaskRefs(db: Db, workspace: WorkspaceConfig, task: Task, defaultWorkspaceName: string | undefined): string[] {
+  const ancestors = ancestorsFromTop(db, task);
+  const transparent = transparentToLineage(task.type);
+  const readIds = new Set((transparent ? ancestors.slice(-1) : countedAncestors(db, workspace.name, task)).map(({ id }) => id));
+  const read = ({ id }: Task) => !taskBranchLostInForce(db, id) && landedTipForLineage(db, id) === undefined;
+  const relied = ancestors.filter((ancestor) => (!transparent && fixedAncestorName(db, workspace, ancestor, defaultWorkspaceName) !== undefined) || (readIds.has(ancestor.id) && read(ancestor)));
+  const diff = task.type === "review" ? taskReadForDiff(db, task) : undefined;
+  const repair = diff && "read" in diff && diff.read.parent_id === task.id && read(diff.read) ? [diff.read] : [];
+  return [...relied, ...repair, task].map(({ id }) => `refs/heads/${taskBranch(id)}`);
+}
+
+/** 依拠する ref を休止中の比較と同じ判定で基準と照らし、動いたか無くなった最初の ref を名指して投げる(ADR 0428 決定2)。照らした今の値を返す。 */
+function compareReliedRefs(db: Db, workspace: WorkspaceConfig, task: Task, defaultWorkspaceName: string | undefined, when: string): ReturnType<typeof taskRefsAtFixing> {
+  const baseline = refValues(storedRefs(db, workspace.name));
+  const current = taskRefsAtFixing(workspace);
+  const relied = reliedTaskRefs(db, workspace, task, defaultWorkspaceName);
+  // ADR 0427 決定1: 一覧が黙って飛ばす行き先の無い symref と、ref が無い場合を区別する。
+  for (const ref of relied) if (!current.has(ref)) throwIfDangling(workspace.path, ref);
+  const values = new Map([...current].map(([ref, { value }]) => [ref, value]));
+  const [moved] = movedFromBaseline(baseline, values, relied);
+  if (moved !== undefined) throw taskRefMoved(workspace, moved, when, baseline.get(moved), values.get(moved));
+  return current;
+}
+
+/** 固定より前の読み `read` の後に、読みが落ちても依拠する ref を照らす —— 無くなった ref を読んだ失敗と、無いものとして出した答えの両方を
+ *  `RefsMovedError` に替える。 */
+function readBeforeFixing<T>(db: Db, workspace: WorkspaceConfig, task: Task, defaultWorkspaceName: string | undefined, when: string, read: () => T): T {
+  try {
+    return read();
+  } finally {
+    compareReliedRefs(db, workspace, task, defaultWorkspaceName, when);
+  }
 }
 
 /** ADR 0372 決定3: 同じ固定の瞬間に `workspace` で固定する祖先なら、列に書く名前(導出の値)。固定しない祖先なら undefined。 */
@@ -4978,6 +5005,11 @@ function baselineAllows(recorded: string | undefined, actual: string | undefined
   return baselineValues(recorded).includes(actual ?? "");
 }
 
+/** `refs` のうち基準の値のままでないもの。休止中の比較は基準と今のキーの和集合を、固定の瞬間は依拠する ref を渡す —— どちらも削除を「動いた」と数える。 */
+function movedFromBaseline(baseline: ReadonlyMap<string, string>, current: ReadonlyMap<string, string>, refs: Iterable<string>): string[] {
+  return [...refs].filter((ref) => !baselineAllows(baseline.get(ref), current.get(ref)));
+}
+
 /** 盤面自身の記録が持つ `ref` の値、記録に行が無ければ undefined。行の**有無**を
  *  呼び出し側に返すのは、着地の帯域外判定(ADR 0103 決定1)が「記録に無い」を不一致
  *  として扱いつつ、人間へ返す理由をそこで書き分けるためである。 */
@@ -5009,7 +5041,7 @@ function refsBesideBaseline(workspace: WorkspaceConfig, baseline: ReadonlyMap<st
 function compareAndFoldBaseline(db: Db, workspace: WorkspaceConfig, when: string, now: Date): ReadonlyMap<string, string> {
   const before = refValues(storedRefs(db, workspace.name));
   const after = refsBesideBaseline(workspace, before);
-  const moved = [...new Set([...before.keys(), ...after.keys()])].filter((ref) => !baselineAllows(before.get(ref), after.get(ref)));
+  const moved = movedFromBaseline(before, after, new Set([...before.keys(), ...after.keys()]));
   if (moved.length > 0) {
     throw new RefsMovedError(
       `workspace ${workspace.name}: refs changed ${when} — ` +
@@ -6973,7 +7005,7 @@ function taskRefAsRecorded(db: Db, namedPlace: WorkspaceConfig, ref: string, whe
   return current;
 }
 
-function taskRefMoved(workspace: WorkspaceConfig, ref: string, when: string, expected: string | undefined, current: string): RefsMovedError {
+function taskRefMoved(workspace: WorkspaceConfig, ref: string, when: string, expected: string | undefined, current: string | undefined): RefsMovedError {
   return new RefsMovedError(`workspace ${workspace.name}: refs changed ${when} — was: ${expected || "absent"} ${ref}, now: ${current || "absent"} ${ref}`);
 }
 
