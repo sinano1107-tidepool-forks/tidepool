@@ -5,9 +5,10 @@ import { BOARD_ACTOR_ID } from "../src/actor-id.js";
 import { DomainError } from "../src/domain-error.js";
 import { listEvents, listEventsOfKinds } from "../src/events.js";
 import { submitAnswer } from "../src/human-verbs.js";
-import { cancelTaskDirectly, completeTask, getTask, listChildren, registerFailureQuestion, registerResolver, resolverMarkOf, type Task } from "../src/tasks.js";
+import { cancelTaskDirectly, completeTask, getTask, listChildren, registerFailureQuestion, registerResolver, resolverMarkOf, settleQuestionAsObserved, type Task } from "../src/tasks.js";
 import { workbenchPath } from "../src/workbench.js";
 import { commitWork, GIT_FIXTURE_TEST_TIMEOUT, git, settleReviews, WORK_COMPLETION } from "./harness.js";
+import { registerPrPromotionFailureQuestion } from "../src/landing.js";
 import { answerPromotion, catchUpConflictRoot, completeResolver, convergeOn, promotionFailures, resolversOf, settleRepairNotMergedBack } from "./landing-fixture.js";
 
 // ADR 0482 決定2・5 / ADR 0492 決定3: 昇格の追いつきの conflict は、作業台の代わりに盤面が立てる解き手が受ける
@@ -180,19 +181,19 @@ it("追いつきの作業台の question が開いている根は、取り込み
   expect(resolvers(c)).toEqual([]);
 });
 
-// ADR 0482 決定5: 回答の中で作業台へ倒れても(question を新しく立てない)、開いている question が根の印を持つ
-it("別の失敗で開いていた question への retry が作業台へ倒れた根は、取り込みの無い次の retry でも解き手を立てない", async () => {
-  let registered = false;
-  const c = await catchUpConflictRoot("resolver-held-after-answer-fall", { openFailure: true, assigneeDeps: { agentRegistered: () => registered } });
-  const [failure] = promotionFailures(c.db, c.repair.id);
-  const first = await answerPromotion(c.db, c.clock, c.landing, c.workspace, failure!, "retry").then(() => undefined, (err: unknown) => err);
-  c.expectA2((first as Error).message);
-  registered = true;
+it("観測で閉じた追いつきの作業台に残った tip を push 失敗の retry は取り込まない", async () => {
+  const c = await catchUpConflictRoot("stale-workbench", { fallen: true });
+  await convergeOn(c.landing, c.repair.id);
+  const [question] = promotionFailures(c.db, c.repair.id);
+  c.resolve();
+  settleQuestionAsObserved(c.db, question!.id, { kind: "conflict_settled_outside_observed", observed: "pr_head_moved" }, c.clock.now());
+  registerPrPromotionFailureQuestion(c.db, c.repair, "push failed", c.clock.now());
+  const [failure] = promotionFailures(c.db, c.repair.id).filter(q => q.status === "todo");
+  const before = git(c.workspace.path, "rev-parse", c.target);
 
-  const again = await answerPromotion(c.db, c.clock, c.landing, c.workspace, failure!, "retry").then(() => undefined, (err: unknown) => err);
+  await answerPromotion(c.db, c.clock, c.landing, c.workspace, failure!, "retry").catch(() => undefined);
 
-  c.expectA2((again as Error).message);
-  expect(resolvers(c)).toEqual([]);
+  expect(git(c.workspace.path, "rev-parse", c.target)).toBe(before);
 });
 
 // ADR 0492 決定5・6: 回答の中で開いた作業台も、question が開いている間は `task/<root>` の生きている受け手 —— 盤面は子を運ばない

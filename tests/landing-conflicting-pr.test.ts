@@ -9,7 +9,7 @@ import type { PrCheck } from "../src/github.js";
 import { blockingRootOf, createLanding, lastPushedHead, registerPrPromotionFailureQuestion, resolverPickupAwaits, rootPrOutcome, settledByObservation } from "../src/landing.js";
 import { RemoteRepositoryMismatchError } from "../src/pickup-predicates.js";
 import { mergedPr } from "../src/precedent.js";
-import { openQuarantineQuestion, openQuarantineQuestions } from "../src/quarantine.js";
+import { openQuarantineQuestion, openQuarantineQuestions, registerResourceStop } from "../src/quarantine.js";
 import type { AuthorityProfile, MergeDial } from "../src/registry.js";
 import { RegistryUnreadableError } from "../src/registry-unreadable-error.js";
 import { cancelTaskDirectly, completeTask, getTask, listQueue, nextCatchUpReceiver, nextSlotTask, pickupTask, recordPrOpened, registerResolver, resolverMarkOf, type Task } from "../src/tasks.js";
@@ -845,6 +845,83 @@ it("解き手を立てられず作業台に倒れた CONFLICTING の PR は、�
   expect(git(c.workspace.path, "merge-base", "--is-ancestor", merged, head)).toBe("");
   expect(git(c.workspace.path, "show", `${head}:feature.txt`)).toBe("protected version\ntask version");
   expect(lastPushedHead(c.db, c.work.id)).toBe(head);
+});
+
+it("PR を読み直す間に registry が止まれば conflict の作業台を開かない", async () => {
+  const c = await prOnMovedProtected("workbench-registry-stop", "external", { assigneeDeps: { agentRegistered: () => false } });
+  c.github.scriptMergeable(1, "CONFLICTING");
+  const read = c.github.getPullRequestState.bind(c.github);
+  vi.spyOn(c.github, "getPullRequestState").mockImplementationOnce(read).mockImplementationOnce(async ref => {
+    const state = await read(ref);
+    registerResourceStop(c.db, "registryUnreadable", null, "invalid registry", c.clock.now());
+    return state;
+  });
+
+  await c.landing.tick("outside_merge");
+
+  expect(openQuarantineQuestion(c.db, "registryUnreadable", null)).toBeDefined();
+  expect(promotionFailures(c.db, c.work.id)).toEqual([]);
+  expect(boardEvents(c.db, c.work.id, "conflict_fell_to_workbench")).toEqual([]);
+  expect(() => c.workbench()).toThrow();
+});
+
+it("workspace の Quarantine の間は conflict の作業台を開かず、解除後の tick が開く", async () => {
+  const c = await prOnMovedProtected("workbench-quarantine", "external", { assigneeDeps: { agentRegistered: () => false } });
+  c.github.scriptMergeable(1, "CONFLICTING");
+  const read = c.github.getPullRequestState.bind(c.github);
+  vi.spyOn(c.github, "getPullRequestState").mockImplementationOnce(read).mockImplementationOnce(async ref => {
+    const state = await read(ref);
+    quarantineWorkspace(c.db, c.workspace.name, new Error("repair the checkout"), c.clock.now());
+    return state;
+  });
+
+  await c.landing.tick("outside_merge");
+
+  expect(promotionFailures(c.db, c.work.id)).toEqual([]);
+  expect(boardEvents(c.db, c.work.id, "conflict_fell_to_workbench")).toEqual([]);
+  expect(() => c.workbench()).toThrow();
+  await answerWorkspaceQuarantine(c, getTask(c.db, openQuarantineQuestion(c.db, "workspace", c.workspace.name)!.id)!);
+  await c.landing.tick("outside_merge");
+  expect(promotionFailures(c.db, c.work.id)).toHaveLength(1);
+  expect(c.workbench()).toBeTruthy();
+});
+
+it("取り込みの無い retry で追いつきが clean なら待っていた子を同じ回に push する", async () => {
+  const c = await prOnMovedProtected("workbench-clean-retry", "external", { assigneeDeps: { agentRegistered: () => false } });
+  c.github.scriptMergeable(1, "CONFLICTING");
+  await c.landing.tick("outside_merge");
+  const [question] = promotionFailures(c.db, c.work.id);
+  const child = await settleRepairNotMergedBack(c.db, c.clock, c.workspace, c.work.id);
+  tearDownRepair(c.db, c.clock, c.workspace, child);
+  settleReviews(c.db, c.clock.now());
+  const publisher = await tempDir("workbench-revert-");
+  git(publisher, "clone", c.workspace.repo!, ".");
+  git(publisher, "revert", "--no-edit", "HEAD");
+  git(publisher, "push", "origin", "main");
+  await refreshProtectedBranch(c.db, c.workspace, undefined, () => c.clock.now(), c.work.id);
+  c.github.scriptMergeable(1, "MERGEABLE");
+
+  await answerPromotion(c.db, c.clock, c.landing, c.workspace, question!, "retry");
+
+  expect(getTask(c.db, question!.id)?.status).toBe("done");
+  expect(git(c.workspace.path, "show", `${forkHead(c.workspace, c.work.id)}:repair.txt`)).toBe("fixed");
+});
+
+it("追いつきの作業台は同じ head の MERGEABLE を重ねても開き、外で head が進めば push 失敗だけが残る", async () => {
+  const c = await prOnMovedProtected("workbench-owner", "external", { assigneeDeps: { agentRegistered: () => false } });
+  c.github.scriptMergeable(1, "CONFLICTING");
+  await c.landing.tick("outside_merge");
+  const [workbench] = promotionFailures(c.db, c.work.id);
+  c.github.scriptMergeable(1, "MERGEABLE");
+  await c.landing.tick("outside_merge");
+  await c.landing.tick("outside_merge");
+  expect(getTask(c.db, workbench!.id)?.status).toBe("todo");
+  registerPrPromotionFailureQuestion(c.db, c.work, "push failed", c.clock.now());
+  await pushOutsideBoard(c.workspace, c.work.id);
+  await c.landing.tick("outside_merge");
+  expect(getTask(c.db, workbench!.id)?.status).toBe("done");
+  expect(promotionFailures(c.db, c.work.id).filter(q => q.status === "todo")).toHaveLength(1);
+  expect(nextCatchUpReceiver(c.db, c.work.id, "refs/remotes/origin/main")).toBe("resolver");
 });
 
 // ADR 0482 決定5: 区切りは conflict の無い head を push するまで —— 解き手の解決の push の前にも追いつきを撃ち、conflict し直せば同じ区切りの2本目

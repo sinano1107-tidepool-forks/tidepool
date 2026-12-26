@@ -276,9 +276,8 @@ export type EventPayload =
   | { kind: "landing_finished"; pr_number: number; basis: "merge" | "content"; landed_tip: string }
   // ADR 0508 決定4: 着地を終えた記録の着地した tip が名前の場所で引けず、子孫の系譜を内容比較で読んだ —— (この task, tip) ごとに1度だけ
   | { kind: "landed_tip_missing"; landed_tip: string }
-  // ADR 0482 決定5: 根の保護ブランチとの conflict を解き手でなく作業台が受けた(昇格の追いつきか local 着地)—— 作業台を開いた根の印は、これと
-  // 開いている着地の question から導く
-  | { kind: "conflict_fell_to_workbench"; question_id?: string }
+  // ADR 0503 決定3: 追いつきは question と保護 ref、解き手の託しは question だけを刻む。local 着地と旧記録は両方を欠く。
+  | { kind: "conflict_fell_to_workbench"; question_id?: string; protected_ref?: string }
   // ADR 0092 / ADR 0106 / ADR 0492 決定3: 着地を1つの門(付帯子 / 書く先の生きている受け手 / 未束ねの異議)で見送った事実。
   | {
       kind: "landing_deferred";

@@ -133,6 +133,7 @@ import {
   editTask,
   expandIssue,
   finishTask,
+  catchUpPairOf,
   getTask,
   HELD_CHECKOUT_ANSWERS,
   hasTaskBranch,
@@ -2122,7 +2123,13 @@ export async function submitAnswer(
   try {
     // 回答を記録する前に済ませる種類ごとの副作用。種類は1つなので順は互いに独立
     switch (kind.kind) {
-      case "pr_promotion_retry":
+      case "pr_promotion_retry": {
+        const pair = catchUpPairOf(deps.db, task.id);
+        if (pair) {
+          const named = buildWorkspaceResolver(deps.resolveWorkspace, deps.workspace)?.(task.workspace);
+          if (named) notice = notCarriedNotice(deps.db, named, pair, now, true);
+          if (notice) break;
+        }
         if (answers[0] === PR_PROMOTION_FAILURE_OPTIONS[0]) {
           // ADR 0119 決定2: 拒まれた retry も poll を撃つ —— 収束が回答の中で立てた解き手(ADR 0482 決定10)の登録は pickup の契機
           const verdict = await answerThroughConvergence(deps.db, deps.landing, task.id, origin, kind.task_id, kind.left_behind).catch((err: unknown) => {
@@ -2143,6 +2150,7 @@ export async function submitAnswer(
           rootRecord = { root: kind.task_id, payload: landingDeclined(task.id, kind) };
         }
         break;
+      }
       case "local_merge":
         if (answers[0] === MERGE_QUESTION_OPTIONS[0]) {
           assertLandingAllowed(deps.db, kind.task_id);

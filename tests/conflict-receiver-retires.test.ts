@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { BOARD_ACTOR_ID } from "../src/actor-id.js";
 import { DomainError } from "../src/domain-error.js";
-import { listEvents } from "../src/events.js";
+import { appendEvent, listEvents } from "../src/events.js";
 import { submitAnswer } from "../src/human-verbs.js";
 import { judgedTip, judgeOwnInstructionChanges, raiseInstructionStop } from "../src/instruction-stop.js";
 import { createLanding, settledByObservation } from "../src/landing.js";
@@ -15,6 +15,7 @@ import { BROKEN_LOOSE, type Break, danglingSymref, garbage, packedLine } from ".
 import { unusedLanding } from "./fakes.js";
 import { failRefWrite, GIT_FIXTURE_TEST_TIMEOUT, git, prepareAtPickup, quarantineQuestion, SETUP_REF_WRITE, shimGit } from "./harness.js";
 import {
+  answerPromotion,
   attachUnsettledChild,
   catchUpConflictRoot,
   commitOutOfBand,
@@ -26,6 +27,7 @@ import {
   endRootLanding,
   escalatedRoot,
   mergeBackResolverUnderRoot,
+  promotionFailures,
   profile,
   resolversOf,
   settleConflictingRepair,
@@ -187,6 +189,26 @@ it.each([
   expect(answered.notice).toContain(`is no longer carried into task/${root.id}`);
   expect(getTask(db, question.id)?.status).toBe("done");
   expect(git(workspace.path, "rev-parse", `task/${root.id}`)).toBe(rootTip);
+});
+
+it.each(["abandon promotion", "converge"] as const)("根の着地が終われば追いつきの作業台の question は %s で退く", async (entry) => {
+  const c = await catchUpConflictRoot(`receiver-retires-catch-up-question-${entry}`, { fallen: true });
+  await convergeOn(c.landing, c.repair.id);
+  const [question] = promotionFailures(c.db, c.repair.id);
+  appendEvent(c.db, {
+    taskId: c.repair.id, actorId: BOARD_ACTOR_ID, origin: "board", at: c.clock.now(),
+    payload: { kind: "nothing_to_land", base: "main", landed_tip: git(c.workspace.path, "rev-parse", c.target) },
+  });
+
+  if (entry === "abandon promotion") {
+    await answerPromotion(c.db, c.clock, c.landing, c.workspace, question!, "abandon promotion");
+    expect(listEvents(c.db, c.repair.id).map(({ kind }) => kind)).not.toContain("landing_declined");
+    expect(getTask(c.db, question!.id)?.status).toBe("done");
+    return;
+  }
+  await c.landing.converge();
+
+  expect(settledByObservation(c.db, getTask(c.db, question!.id)!)).toBe("pair_retired_observed");
 });
 
 // ADR 0504 決定1: 根の追いつき (`task/<root>`, 保護ブランチ) は根の着地が終わるまで導かれる —— 内容の出口で終えた根の解き手は退く

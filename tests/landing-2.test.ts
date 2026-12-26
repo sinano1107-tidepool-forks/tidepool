@@ -450,7 +450,7 @@ it("追いつきの conflict で作業台を開けなくても本文はその理
   c.expectA2((refusal as Error).message);
 });
 
-it("別の失敗で開いていた昇格失敗 question への retry は追いつきの conflict に当たって拒まれ、作業台を開き、作業台で merge した次の retry が通る", async () => {
+it("別の失敗で開いていた昇格失敗 question への retry は追いつきの conflict に当たって拒まれ、追いつきの作業台の question への retry が取り込む", async () => {
   const c = await catchUpConflictRoot("catch-up-conflict-on-retry", { openFailure: true, fallen: true });
   const [failure] = promotionFailures(c.db, c.repair.id);
   const before = git(c.workspace.path, "rev-parse", c.target);
@@ -464,8 +464,11 @@ it("別の失敗で開いていた昇格失敗 question への retry は追い�
   expect(listEventsOfKinds(c.db, ["workbench_taken_in"])).toEqual([]);
   expect(c.github.requests).toEqual([]);
 
+  const workbench = promotionFailures(c.db, c.repair.id).find(q => q.id !== failure!.id)!;
   c.resolve();
-  await answerPromotion(c.db, c.clock, c.landing, c.workspace, failure!, "retry");
+  await expect(answerPromotion(c.db, c.clock, c.landing, c.workspace, failure!, "retry")).rejects.toThrow("this answer is refused");
+  expect(git(c.workspace.path, "rev-parse", c.target)).toBe(before);
+  await answerPromotion(c.db, c.clock, c.landing, c.workspace, workbench, "retry");
 
   expect(getTask(c.db, failure!.id)?.status).toBe("done");
   expect(c.github.requests).toEqual([expect.objectContaining({ branch: c.target, base: "main" })]);
@@ -1302,6 +1305,11 @@ it("書き換えられた記録済みの PR への2回目の「merge」の追い
   expect(refusal).toEqual(expect.stringMatching(/^main does not merge cleanly into /));
   expect(refusal).toContain("Then answer `merge` again.");
   expect(refusal).not.toContain("`retry`");
+  c.resolve();
+  const before = git(c.workspace.path, "rev-parse", c.target);
+
+  expect(await answerMerge()).toContain("this answer is refused");
+  expect(git(c.workspace.path, "rev-parse", c.target)).toBe(before);
 });
 
 // spec #3273 text C6: 作業台を残した取り込みは、後の拒否(CI 待ちの text A10)にも添える

@@ -1226,16 +1226,17 @@ export function openPrPromotionQuestionIds(db: Db, taskId: string): string[] {
   return db.prepare("SELECT id FROM tasks WHERE question_pending_pr_promotion_task_id = ? AND status = 'todo'").pluck().all(taskId) as string[];
 }
 
-/** ADR 0482 決定5・11: 根 `rootId` の開いている作業台の question —— 託した question か、食い違い(ADR 0399 決定5)以外の昇格の失敗。
- *  「解けなかった」の印、追いつきの作業台の受け手、外の観測が閉じる question がこれを読む。 */
-export function openWorkbenchQuestionIds(db: Db, rootId: string): string[] {
-  return db
-    .prepare(`SELECT q.id FROM tasks q WHERE q.status = 'todo' AND (
-        (q.question_pending_pr_promotion_task_id = @root AND q.question_pr_promotion_repo_mismatch IS NOT 1)
-        OR q.id IN (SELECT json_extract(payload, '$.question_id') FROM events WHERE task_id = @root AND kind = 'conflict_fell_to_workbench'))
-      ORDER BY q.rowid`)
-    .pluck()
-    .all({ root: rootId }) as string[];
+/** ADR 0503 決定2・3: 追いつきの作業台と根の解き手が託した question だけが書く先を専有する。 */
+export function openWorkbenchQuestionIds(db: Db, rootId: string, protectedRef: string): string[] {
+  return db.prepare(`
+    SELECT q.id FROM events e JOIN tasks q ON q.id = json_extract(e.payload, '$.question_id')
+     WHERE e.task_id = @root AND e.kind = 'conflict_fell_to_workbench' AND q.status = 'todo'
+       AND (json_extract(e.payload, '$.protected_ref') = @protectedRef OR q.question_merge_back_target = 'task/' || @root)
+       AND NOT EXISTS (
+         SELECT 1 FROM events intake WHERE intake.task_id IS NULL AND intake.kind = 'workbench_taken_in' AND intake.id > e.id
+           AND json_extract(intake.payload, '$.target') = 'refs/heads/task/' || @root
+           AND json_extract(intake.payload, '$.carried') = @protectedRef)
+     ORDER BY q.rowid`).pluck().all({ root: rootId, protectedRef }) as string[];
 }
 
 /** 根 `taskId` の開いている local 着地の question を登録順に。 */
@@ -5147,6 +5148,14 @@ export function mergeBackQuestionsOn(db: Db, branches: string[]): string[] {
     .all({ branches: JSON.stringify(branches) }) as string[];
 }
 
+/** ADR 0503 決定3: 専用の昇格失敗 question が名指した追いつきの組。 */
+export function catchUpPairOf(db: Db, question: string): ConflictPair | undefined {
+  return db.prepare(`
+    SELECT 'task/' || task_id AS target, json_extract(payload, '$.protected_ref') AS carried
+      FROM events WHERE kind = 'conflict_fell_to_workbench' AND json_extract(payload, '$.question_id') = ?
+       AND json_type(payload, '$.protected_ref') = 'text'`).get(question) as ConflictPair | undefined;
+}
+
 /** ADR 0504 決定1: (書く先, 運ばれる側) の生きている受け手(未決着の解き手 —— `carried` は印の相手側の ref —— と、question が開いている merge back の
  *  作業台)と、その組を名指して配達を止めた question(受け手ではない —— `deliveryStopOn`)。 */
 export function receiversAndPairQuestions(db: Db): Array<ConflictPair & { id: string; resolver: boolean }> {
@@ -5155,6 +5164,10 @@ export function receiversAndPairQuestions(db: Db): Array<ConflictPair & { id: st
       `SELECT t.id, json_extract(reg.payload, '$.resolver.target') AS target, json_extract(reg.payload, '$.resolver.counterpart') AS carried, 1 AS resolver
          FROM tasks t JOIN events reg ON reg.task_id = t.id AND reg.kind = 'task_registered'
         WHERE ${unsettledSql("t.status")} AND json_extract(reg.payload, '$.resolver') IS NOT NULL
+       UNION ALL
+       SELECT q.id, 'task/' || e.task_id, json_extract(e.payload, '$.protected_ref'), 0
+         FROM events e JOIN tasks q ON q.id = json_extract(e.payload, '$.question_id')
+        WHERE e.kind = 'conflict_fell_to_workbench' AND json_type(e.payload, '$.protected_ref') = 'text' AND q.status = 'todo'
        UNION ALL
        SELECT q.id, q.question_merge_back_target, q.question_merge_back_carried, 0 FROM tasks q WHERE ${mergeBackWorkbenchSql("q")}
        UNION ALL
@@ -5320,8 +5333,9 @@ export function cancelCiRepairByBoard(db: Db, repairId: string, reason: CiPursui
  *  いれば作業台(決定11 で託した場合も含む)。盤面の名義の cancel(決定4)は作業台を開かないが、立った1本には数える。数えるのは
  *  `countStart` から。`protectedRef` は運ばれる側の保護ブランチの ref。 */
 export function nextCatchUpReceiver(db: Db, rootId: string, protectedRef: string): "resolver" | "workbench" {
-  // 印: 作業台へ倒れた後、着地の question(昇格の失敗か local 着地)が開いている間
-  if (fellToWorkbench(db, rootId, protectedRef) && openWorkbenchQuestionIds(db, rootId).length + openLocalMergeQuestionIds(db, rootId).length > 0) return "workbench";
+  if (liveCatchUpWorkbench(db, rootId, protectedRef)) return "workbench";
+  // ADR 0503 決定6: local 着地だけは従来の区切りを使う。
+  if (openLocalMergeQuestionIds(db, rootId).length > 0 && fellToWorkbench(db, rootId, protectedRef)) return "workbench";
   const raised = resolversInPeriod(db, rootId, protectedRef);
   return raised.length >= 2 || raised.at(-1) === "fell" ? "workbench" : "resolver";
 }
@@ -5334,7 +5348,7 @@ function countStart(db: Db, rootId: string, protectedRef: string): number {
     .prepare(
       `WITH handoff_questions AS (
          SELECT json_extract(payload, '$.question_id') AS id FROM events
-          WHERE task_id = @root AND kind = 'conflict_fell_to_workbench' AND json_type(payload, '$.question_id') = 'text'
+          WHERE task_id = @root AND kind = 'conflict_fell_to_workbench' AND json_type(payload, '$.question_id') = 'text' AND json_type(payload, '$.protected_ref') IS NULL
        )
        SELECT COALESCE(MAX(id), 0) FROM events
         WHERE (task_id = @root AND kind IN ('pr_opened', 'pr_branch_pushed'))
@@ -5357,7 +5371,7 @@ const fellToWorkbench = (db: Db, rootId: string, protectedRef: string): boolean 
 /** ADR 0482 決定5・11 / ADR 0492 決定5・6: 根の追いつきの作業台が `task/<root>` の生きている受け手なら、その question の id。
  *  昇格の失敗か託した question が開いている間だけ、取り込みまで数える。 */
 export function liveCatchUpWorkbench(db: Db, rootId: string, protectedRef: string): string | undefined {
-  return fellToWorkbench(db, rootId, protectedRef) ? openWorkbenchQuestionIds(db, rootId)[0] : undefined;
+  return landingOver(db, rootId) ? undefined : openWorkbenchQuestionIds(db, rootId, protectedRef)[0];
 }
 
 /** ADR 0482 決定4: 解き手 `taskId` が、持ち主(根)の書く先 `task/<root>` に保護ブランチ `protectedRef` を merge する解き手か —— 外の変化の観測と、

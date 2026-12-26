@@ -103,7 +103,6 @@ import {
   buildWorkspaceResolver,
   CatchUpConflictStop,
   catchUpTaskBranch,
-  catchUpWorkbenchExists,
   clearRefusedOnce,
   compareRefsBeforeLanding,
   DeclaredRepoMismatchError,
@@ -1159,8 +1158,15 @@ export function registerPrPromotionFailureQuestion(
   purpose = `Landing completed task "${task.title}" failed: ${error}`,
   tip: string | null = null,
   repoMismatch = false,
+  protectedRef?: string,
 ): void {
-  registerPrPromotionQuestion(db, task, `PR promotion failed: ${task.title}`, purpose, now, tip, repoMismatch ? "repo_mismatch" : undefined);
+  db.transaction(() => {
+    const question = registerPrPromotionQuestion(db, task, `PR promotion failed: ${task.title}`, purpose, now, tip, repoMismatch ? "repo_mismatch" : undefined);
+    if (protectedRef) appendEvent(db, {
+      taskId: task.id, actorId: BOARD_ACTOR_ID, origin: "board", at: now,
+      payload: { kind: "conflict_fell_to_workbench", question_id: question.id, protected_ref: protectedRef },
+    });
+  })();
 }
 
 function registerPrPromotionQuestion(
@@ -1172,7 +1178,7 @@ function registerPrPromotionQuestion(
   tip: string | null,
   /** 立った理由の印: repo の食い違い(ADR 0456 決定3)か積み残し(ADR 0492 決定4)。 */
   mark?: "repo_mismatch" | "left_behind",
-): void {
+): Task {
   // ADR 0399 決定5: PR を記録した根にだけ着地を終える出口を足す(行は読み直す —— 同じ回に PR を記録した根もある)。記録と宣言の食い違いで
   // 止まった PR の根には断念を出さない —— 断念はキューの行と merge question を残し、次の tick が同じ食い違いを問い直す。他の止まりは
   // PR の有無によらず断念を残す(ADR 0241 決定3)
@@ -1183,7 +1189,7 @@ function registerPrPromotionQuestion(
       : mark === "repo_mismatch" || rootPrOutcome(db, task.id)?.state === "MERGED"
         ? [PR_PROMOTION_FAILURE_OPTIONS[0], END_LANDING_OPTION]
         : [...PR_PROMOTION_FAILURE_OPTIONS, END_LANDING_OPTION];
-  registerTask(
+  return registerTask(
     db,
     {
       type: "question",
@@ -1942,14 +1948,16 @@ export function createLanding(deps: LandingDeps): Landing {
     settlePrPromotionQuestionsAsObserved(deps.db, taskId, deps.clock.now(), ctx.answering);
   const failed = (task: Task, reason: LandingFailureReason, error: unknown, ctx: RootContext, repoMismatch = false): LandingVerdict => {
     const message = error instanceof Error ? error.message : String(error);
-    // ADR 0482 決定5: 作業台へ倒れた事実は、回答の中(question を立てない)でも外でも根に刻む —— 印はこれと開いている昇格の question から導く
-    if (error instanceof CatchUpConflictStop) recordBoardFact(task.id, { kind: "conflict_fell_to_workbench" });
-    // ADR 0241 決定6 の線: 無人の回は、根にもう開いている昇格の question があれば重ねない —— merge を記録した根は開いた question を越えて毎回書き直す(ADR 0500 決定5)
-    const asked = ctx.intake === undefined && openPrPromotionQuestionIds(deps.db, task.id).length > 0;
-    return stopOrAsk(ctx.workspaceName(), ctx.intake !== undefined || asked, () =>
-      // ADR 0371 決定11: 作業台を開いた時点で question が立つ場面は、本文がその在り処を言う —— 追いつきの conflict(text A2)と出元 repo の盤面の
-      // 知らない commit(text D1)の文そのもの。巻き戻しの文(text D2)も本文になる(ADR 0376 決定6)。食い違いの文は tick が立てる本文と同じにする
-      registerPrPromotionFailureQuestion(deps.db, task, message, deps.clock.now(), error instanceof PromotionStopError || repoMismatch ? message : undefined, readQuestionTip(task), repoMismatch),
+    const conflict = error instanceof CatchUpConflictStop;
+    const attended = conflict
+      ? liveCatchUpWorkbench(deps.db, task.id, error.protectedRef) !== undefined
+      : ctx.intake !== undefined || openPrPromotionQuestionIds(deps.db, task.id).length > 0;
+    // ADR 0503 決定3・4: 回答を拒んでも、追いつきの作業台は専用の昇格失敗 question が受ける。
+    return stopOrAsk(ctx.workspaceName(), attended, () =>
+      registerPrPromotionFailureQuestion(
+        deps.db, task, message, deps.clock.now(), error instanceof PromotionStopError || repoMismatch ? message : undefined,
+        readQuestionTip(task), repoMismatch, conflict ? error.protectedRef : undefined,
+      ),
     ) ?? { kind: "failed", reason, error: message };
   };
   // ADR 0399 決定5: 食い違った根だけに問う。ADR 0456 決定3: 食い違いの question が開いている間は、中身が変わっても tick は問い直さない
@@ -2377,9 +2385,9 @@ export function createLanding(deps: LandingDeps): Landing {
   /** ADR 0482 決定4・5: 根の PR の読みが外の変化なら、根の解き手を盤面の名義で cancel し、「解けなかった」の印を外す —— 印は外の merge・close か、
    *  head が外で動いて conflict が無くなった(MERGEABLE)ときだけ外れ、開いている作業台の question は観測で閉じる。 */
   const settleOnOutsideChange = (root: string, protectedRef: string, observed: PrOutsideChange, mergeable?: PrStateRead["mergeable"]): void => {
-    if (liveCatchUpWorkbench(deps.db, root, protectedRef) !== undefined && (observed !== "pr_head_moved" || mergeable === "MERGEABLE")) {
+    if (observed !== "pr_head_moved" || mergeable === "MERGEABLE") {
       // 食い違いの question(ADR 0399 決定5)は作業台の question でなく、外の観測では解けない —— 閉じない
-      for (const id of openWorkbenchQuestionIds(deps.db, root)) settleQuestionAsObserved(deps.db, id, { kind: "conflict_settled_outside_observed", observed }, deps.clock.now());
+      for (const id of openWorkbenchQuestionIds(deps.db, root, protectedRef)) settleQuestionAsObserved(deps.db, id, { kind: "conflict_settled_outside_observed", observed }, deps.clock.now());
     }
     const resolver = liveRootResolver(deps.db, root, protectedRef);
     if (resolver !== undefined) cancelResolverStoppingSession(resolver, { resolver_observed: observed });
@@ -2413,8 +2421,8 @@ export function createLanding(deps: LandingDeps): Landing {
       ${landingUnendedSql("t")} OR t.id IN (
         SELECT child.parent_id FROM tasks child WHERE ${unsettledSql("child.status")} AND (${resolverSql("child")} OR ${mergeBackWorkbenchSql("child")})
         UNION ALL
-        SELECT question_pending_pr_promotion_task_id FROM tasks WHERE status = 'todo' AND question_pending_pr_promotion_task_id IS NOT NULL
-          AND question_pr_promotion_repo_mismatch IS NOT 1)) ORDER BY t.rowid`).all() as Array<{ id: string; pr_number: number }>;
+        SELECT e.task_id FROM events e JOIN tasks q ON q.id = json_extract(e.payload, '$.question_id')
+         WHERE e.kind = 'conflict_fell_to_workbench' AND q.status = 'todo')) ORDER BY t.rowid`).all() as Array<{ id: string; pr_number: number }>;
     for (const { id, pr_number } of roots) {
       try {
         if (landingEnded(deps.db, id) && rootPrOutcome(deps.db, id) === null) continue;
@@ -2547,6 +2555,12 @@ export function createLanding(deps: LandingDeps): Landing {
       // ADR 0399 決定3: この根の push・PR の作成・PR の読みは、行き先を読むたびに根の記録を今の宣言と比べる
       const workspace = checkedRoot(named, task.id);
       const remoteBacked = isRemoteBacked(workspace);
+      const owner = remoteBacked ? liveCatchUpWorkbench(deps.db, task.id, exactProtectedBranchRef(workspace)) : undefined;
+      const retryWorkbench = owner !== undefined && retrying === owner;
+      if (owner && !retryWorkbench && ctx.intake && !merged) {
+        const answer = merging ? "merge" : "retry";
+        return failedAnswer(heldByMergeBackRefusal(taskBranch(task.id), `merge ${protectedBranch(workspace)} into it`, answer));
+      }
       // ADR 0241 決定7: push しても積み残しが消えなければ、着地したとは言わない —— quarantine が抱えていなければ失敗 question を1回立てる
       const afterPush = (landed: LandingVerdict, pushed: string): LandingVerdict => {
         stopRootIfRefsMoved(workspace);
@@ -2582,9 +2596,9 @@ export function createLanding(deps: LandingDeps): Landing {
       // ADR 0500 決定4: merge を記録した根は、書く先の pass も内容の比較もせずに着地を終える。落ちた回の失敗は根の失敗の出口へ(`failed`)
       if (merged) return await finishMerged(task, workspace, merged, ctx);
       /** この根の分解ツリーの書く先の pass(比較は呼び手が済ませた)。運べなければ(内容を比べられない、資源の故障)workspace の Quarantine の verdict。 */
-      const deliverTree = (): LandingVerdict | undefined => {
+      const deliverTree = (answering?: string): LandingVerdict | undefined => {
         try {
-          deliverMergeBacks(deps.db, workspace, deps.workspace?.name, workbenchBase, now, () => true, { root: task.id, assigneeDeps: deps.assigneeDeps });
+          deliverMergeBacks(deps.db, workspace, deps.workspace?.name, workbenchBase, now, () => true, { root: task.id, assigneeDeps: deps.assigneeDeps, answering });
           return undefined;
         } catch (error) {
           settleFailure("writeTargetPass", error, stopWriteTargets(workspace.name));
@@ -2597,7 +2611,7 @@ export function createLanding(deps: LandingDeps): Landing {
       if (undelivered) return undelivered;
       // ADR 0500 決定2: 祖先の着地した tip に含まれる task は、内容を比べずに着地済み。それ以外は今の内容比較で読む
       const tip = taskBranchTip(workspace, task.id);
-      if ((landedTip !== undefined && isAncestor(workspace, tip, landedTip)) || !taskHasContentToLand(workspace, task.id)) {
+      if (!retryWorkbench && ((landedTip !== undefined && isAncestor(workspace, tip, landedTip)) || !taskHasContentToLand(workspace, task.id))) {
         // ADR 0265 決定3: merge の記録が無い PR の根は内容で終わる。キューの行と merge question は PR の状態の読み取りが閉じる
         if (task.pr_number !== null) return finishLanding(task, workspace, task.pr_number, "content", tip, ctx);
         const base = protectedBranchRef(workspace);
@@ -2642,7 +2656,7 @@ export function createLanding(deps: LandingDeps): Landing {
       // (ADR 0482 決定5 —— conflict し直せば同じ区切りに数える)、追いつきの作業台を取り込む retry(ADR 0376 決定8)
       const catchUpDueAnyway = catchUpReason === "conflict" || catchUpReason === "stale_pair" ||
         resolverRaisedInPeriod(deps.db, task.id, exactProtectedBranchRef(workspace)) ||
-        (ctx.intake?.entry === "promotion_retry" && catchUpWorkbenchExists(workspace, task.id, workbenchBase));
+        retryWorkbench;
       // ADR 0516 決定9: 走らせ直しは頼んだ後でも人間が止める —— 止めた記録が head の段を消すので、await の後に読み直す
       const catchUpDue = () => catchUpDueAnyway || (catchUpReason === "ci_restart" && task.pr_number !== null &&
         ciRedRecordOf(deps.db, task.id, task.pr_number).protectedBranchStage(lastPushedHead(deps.db, task.id) ?? "") === "restarting");
@@ -2664,20 +2678,27 @@ export function createLanding(deps: LandingDeps): Landing {
       // ADR 0482 決定2・9(ADR 0105 決定2 の上書き): fork 元に先立たれた根に加え、GitHub が conflict と言う PR の根にも撃つ
       const catchUp = (): LandingVerdict | undefined => {
         if (!outlivedForkSource && !catchUpDue()) return undefined;
-        const caughtUp = ctx.intake && takeInCatchUp(deps.db, workspace, task.id, ctx.intake);
+        // ADR 0503 決定4: PR の読みを待つ間の止まりも、作業台を開く前に読む。
+        const stopped = quarantinedRoot(workspace.name);
+        if (stopped) return stopped;
+        if (registryUnreadableOpen(deps.db)) return failedAnswer(REGISTRY_STOPPED_REFUSAL);
+        if (!ctx.intake && owner) return undefined;
+        const caughtUp = retryWorkbench && ctx.intake && takeInCatchUp(deps.db, workspace, task.id, ctx.intake);
         if (caughtUp) ctx.outcome.kept.push(caughtUp);
         // ADR 0492 決定5・6: 取り込みが追いつきの作業台の専有を解く —— その間待たせた配達を、追いつきと push の前に運ぶ(人間の tip を先に取り込む順)。
         // 取り込みが無ければ作業台はまだ専有していて、この pass は書かない
-        const notDelivered = ctx.intake && deliverTree();
+        const stillHeld = retryWorkbench && liveCatchUpWorkbench(deps.db, task.id, exactProtectedBranchRef(workspace)) === owner;
+        const notDelivered = ctx.intake && !stillHeld && deliverTree();
         if (notDelivered) return notDelivered;
         // ADR 0371 決定11: conflict の拒否は答え直す回答を言う —— `merge` の中の追いつきなら `merge`
         const answer = ctx.intake?.entry === "landing_merge" ? "merge" : "retry";
         // ADR 0482 決定2・5: conflict は盤面が立てる解き手が受ける。今の作業台と question が受けるのは、人間担当の根、区切りの3本目・cancel された
         // 解き手の後、担い手を写せないとき(ADR 0459 決定5)、外の head への `merge` 回答(ADR 0482 決定4: 外の head の PR には解き手を立てない)
         const raiseResolver =
-          answer === "retry" ? (conflicted: ConflictedPath[]) => raiseRootResolver(deps.db, task, workspace, conflicted, deps.clock.now(), deps.assigneeDeps) : undefined;
+          answer === "retry" && !retryWorkbench ? (conflicted: ConflictedPath[]) => raiseRootResolver(deps.db, task, workspace, conflicted, deps.clock.now(), deps.assigneeDeps) : undefined;
         const caught = catchUpTaskBranch(deps.db, workspace, task.id, workbenchBase, deps.clock.now(), answer, raiseResolver);
-        if (caught === "caught up") return undefined;
+        // ADR 0503 決定2: 取り込む tip が無くても、clean な追いつきで待っていた子を同じ push に載せる。
+        if (caught === "caught up") return stillHeld ? deliverTree(owner) : undefined;
         // ADR 0492 決定5: merge back の受け手が task/<root> を専有している —— 盤面は書かず、回答はその決着の後に答え直させる
         if (caught === "held" && ctx.intake) return failedAnswer(heldByMergeBackRefusal(taskBranch(task.id), `merge ${protectedBranch(workspace)} into it`, answer));
         // ADR 0482 決定10: 回答の中の conflict は回答を拒んで解き手を立て、拒否文がそれと答え直しを言う。ADR 0492 決定3: 昇格の失敗の question は
