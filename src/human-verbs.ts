@@ -121,6 +121,7 @@ import {
   type ChildSpec,
   cancelRcasByAnswer,
   cancelTaskDirectly,
+  catchUpPairOf,
   checkHumanCompletionReview,
   completeReportedTask,
   completeTask,
@@ -133,7 +134,6 @@ import {
   editTask,
   expandIssue,
   finishTask,
-  catchUpPairOf,
   getTask,
   HELD_CHECKOUT_ANSWERS,
   hasTaskBranch,
@@ -2120,13 +2120,22 @@ export async function submitAnswer(
   // 着地の回答が根に刻む事実 —— 回答と同じトランザクションで刻む(PR の merge は ADR 0265 決定1、ローカル着地の merge と hold は ADR 0289 決定1・3、
   // 断る回答は ADR 0394 決定5)。merge も断りも選択肢が名指す行為なので、どれも回答した人間の名義(ADR 0400 決定1・3)
   let rootRecord: { root: string; payload: TaskScopedPayload } | undefined;
+  /** 運ばれないと言う文(ADR 0504 決定3)のためだけの解決 —— 解けない・registry を読めないときは undefined。 */
+  const resolvedOrUndefined = (workspace: string | null): WorkspaceConfig | undefined => {
+    try {
+      return buildWorkspaceResolver(deps.resolveWorkspace, deps.workspace)?.(workspace);
+    } catch {
+      return undefined;
+    }
+  };
   try {
     // 回答を記録する前に済ませる種類ごとの副作用。種類は1つなので順は互いに独立
     switch (kind.kind) {
       case "pr_promotion_retry": {
         const pair = catchUpPairOf(deps.db, task.id);
         if (pair) {
-          const named = buildWorkspaceResolver(deps.resolveWorkspace, deps.workspace)?.(task.workspace);
+          // 断念も「end landing」も workspace を要らない —— 解けなければ今どおり進む
+          const named = resolvedOrUndefined(task.workspace);
           if (named) notice = notCarriedNotice(deps.db, named, pair, now, true);
           if (notice) break;
         }
@@ -2554,12 +2563,7 @@ export async function submitAnswer(
         if (answers[0] !== MERGE_BACK_FAILURE_OPTIONS[1]) {
           // ADR 0504 決定3: 運ばれない書く先への `retry` は、そう言って閉じる。workspace を解けない・判じられないときは今どおり閉じて収束に任せる —— 収束は
           // 導かれる組にしか配達しない
-          let named: WorkspaceConfig | undefined;
-          try {
-            named = buildWorkspaceResolver(deps.resolveWorkspace, deps.workspace)?.(ownerWorkspace);
-          } catch {
-            named = undefined;
-          }
+          const named = resolvedOrUndefined(ownerWorkspace);
           if (named) notice = notCarriedNotice(deps.db, named, kind, now, false);
           break;
         }

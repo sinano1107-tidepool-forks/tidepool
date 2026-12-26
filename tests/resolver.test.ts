@@ -316,7 +316,7 @@ it.each<[string, (name: string) => ReturnType<typeof conflictedRoot>, "retry" | 
   const before = git(ws.path, "rev-parse", target);
   const raise = answer === "retry" ? (conflicted: ConflictedPath[]) => raiseRootResolver(db, root, ws, conflicted, NOW) : undefined;
 
-  const outcome = catchUpTaskBranch(db, ws, root.id, base, NOW, answer, raise);
+  const outcome = catchUpTaskBranch(db, ws, root.id, base, NOW, raise);
 
   expect(outcome).toBe("held");
   expect(listChildren(db, root.id).filter(({ id }) => resolverMarkOf(db, id)?.counterpart === COUNTERPART)).toEqual([]);
@@ -758,7 +758,7 @@ it("倒れた解き手で作業台を開いた根は、作業台の question が
   expect(nextCatchUpReceiver(db, root.id, COUNTERPART)).toBe("resolver");
 });
 
-// ADR 0482 決定5: 印と追いつきの作業台の受け手が読むのは作業台の question だけ —— 食い違いの question(ADR 0399 決定5)は数えない
+// ADR 0503 決定2: `task/<root>` を専有するのは追いつきの作業台の question だけ —— 根に開いているほかの昇格の失敗(push の失敗など)は次の受け手を変えない
 it("追いつきの作業台が閉じた後の push 失敗は書く先を専有しない", () => {
   const db = openDb(":memory:");
   onTestFinished(() => {
@@ -789,7 +789,7 @@ it("conflict した path は引用されずに解き手へ渡る(英数字でな
   const { db, ws, root } = await conflictedRoot("resolver-non-ascii-path", undefined, "解き手.txt");
   let named: ConflictedPath[] = [];
 
-  const outcome = catchUpTaskBranch(db, ws, root.id, await tempDir("tidepool-workbenches-"), NOW, "retry", (conflicted) => {
+  const outcome = catchUpTaskBranch(db, ws, root.id, await tempDir("tidepool-workbenches-"), NOW, (conflicted) => {
     named = conflicted;
     return "resolver raised";
   });
